@@ -28,6 +28,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import java.awt.Toolkit
+import java.awt.datatransfer.DataFlavor
 import java.awt.BasicStroke
 import java.awt.Color as AwtColor
 import java.awt.Font as AwtFont
@@ -297,6 +300,12 @@ fun ScreenMirrorPanel(
     var focused      by remember { mutableStateOf(false) }
     val scope        = rememberCoroutineScope()
     val focusReq     = remember { FocusRequester() }
+    // One ordered queue: keystrokes must reach the device in the order they were typed
+    val keyQueue     = remember { Channel<String>(Channel.UNLIMITED) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { for (cmd in keyQueue) serialComm.sendCommand(cmd) }
+    }
 
     LaunchedEffect(isStreaming) {
         if (isStreaming) {
@@ -405,19 +414,21 @@ fun ScreenMirrorPanel(
                 )
                 .onKeyEvent { ev ->
                     if (!isConnected || ev.type != KeyEventType.KeyDown) return@onKeyEvent false
-                    scope.launch(Dispatchers.IO) {
-                        when (ev.key) {
-                            Key.DirectionUp             -> serialComm.sendCommand("nav up")
-                            Key.DirectionDown           -> serialComm.sendCommand("nav down")
-                            Key.DirectionRight          -> serialComm.sendCommand("nav next")
-                            Key.DirectionLeft           -> serialComm.sendCommand("nav prev")
-                            Key.Enter, Key.NumPadEnter  -> serialComm.sendCommand("nav select")
-                            Key.Escape                  -> serialComm.sendCommand("nav esc")
-                            Key.Backspace               -> serialComm.sendRaw(byteArrayOf(0x08))
-                            else -> {
-                                val cp = ev.utf16CodePoint
-                                if (cp in 0x20..0x7E) serialComm.sendRaw(byteArrayOf(cp.toByte()))
-                            }
+                    val shortcut = (ev.isCtrlPressed && !ev.isAltPressed) || ev.isMetaPressed
+                    when {
+                        shortcut && ev.key == Key.V   -> clipboardText().chunked(16).forEach { keyQueue.trySend(typeCommand(it)) }
+                        shortcut                      -> return@onKeyEvent false
+                        ev.key == Key.DirectionUp     -> keyQueue.trySend("nav up")
+                        ev.key == Key.DirectionDown   -> keyQueue.trySend("nav down")
+                        ev.key == Key.DirectionRight  -> keyQueue.trySend("nav next")
+                        ev.key == Key.DirectionLeft   -> keyQueue.trySend("nav prev")
+                        ev.key == Key.Enter || ev.key == Key.NumPadEnter -> keyQueue.trySend("nav select")
+                        ev.key == Key.Escape          -> keyQueue.trySend("nav esc")
+                        ev.key == Key.Backspace       -> keyQueue.trySend("nav key 08")
+                        else -> {
+                            val cp = ev.utf16CodePoint
+                            if (cp !in 0x20..0x7E) return@onKeyEvent false
+                            keyQueue.trySend(typeCommand(cp.toChar().toString()))
                         }
                     }
                     true
@@ -462,7 +473,7 @@ fun ScreenMirrorPanel(
             // Keyboard-active hint
             if (isConnected && bmp != null) {
                 Text(
-                    if (focused) "⌨ KEYBOARD LIVE — ARROWS NAVIGATE" else "CLICK TO GRAB KEYBOARD",
+                    if (focused) "⌨ KEYBOARD LIVE — ARROWS NAVIGATE · TYPE TO ENTER TEXT" else "CLICK TO GRAB KEYBOARD",
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 6.dp)
@@ -476,6 +487,15 @@ fun ScreenMirrorPanel(
         }
     }
 }
+
+/** "nav key <hex>" types into the device's open on-screen keyboard (needs firmware support). */
+private fun typeCommand(text: String) =
+    "nav key " + text.toByteArray(Charsets.US_ASCII).joinToString("") { "%02x".format(it) }
+
+private fun clipboardText(): String = try {
+    (Toolkit.getDefaultToolkit().systemClipboard.getData(DataFlavor.stringFlavor) as String)
+        .filter { it.code in 0x20..0x7E }
+} catch (_: Exception) { "" }
 
 /** Keycap-style button for the D-pad. */
 @Composable
